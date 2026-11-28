@@ -453,6 +453,12 @@
       return;
     }
 
+    if (POS_FKEYS.sman && evt.key === POS_FKEYS.sman) {
+      evt.preventDefault();
+      window.triggerReprint();
+      return;
+    }
+
     if (POS_FKEYS.cWithD && evt.key === POS_FKEYS.cWithD) {
       evt.preventDefault();
       window.openCashInOutModal('OUT');
@@ -1937,6 +1943,45 @@
         alert('Failed to void previous transaction.');
       });
   };
+
+  // Reprint a saved receipt (marked REPRINT). Needs a manager PIN.
+  window.triggerReprint = function () {
+    var receiptNo = prompt('Enter receipt number to reprint:');
+    if (receiptNo === null) {
+      return;
+    }
+    receiptNo = String(receiptNo || '').trim();
+    if (!receiptNo) {
+      alert('Receipt number is required.');
+      return;
+    }
+
+    var managerPin = prompt('Manager PIN required to reprint a receipt:');
+    if (managerPin === null) {
+      return;
+    }
+    managerPin = String(managerPin || '').trim();
+    if (!managerPin) {
+      alert('Manager PIN is required.');
+      return;
+    }
+
+    postFormEncoded(RECEIPT_REPRINT_URL, {
+      receipt_no: receiptNo,
+      manager_pin: managerPin,
+    })
+      .then(function (res) {
+        if (!res.ok || !res.data.ok) {
+          alert(res.data.error || 'Failed to reprint receipt.');
+          return;
+        }
+        alert('Receipt reprinted: ' + res.data.receipt_no);
+      })
+      .catch(function () {
+        alert('Failed to reprint receipt.');
+      });
+  };
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------

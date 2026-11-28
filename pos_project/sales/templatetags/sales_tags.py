@@ -1,4 +1,8 @@
+import os
+
 from django import template
+from django.contrib.staticfiles import finders
+from django.templatetags.static import static
 
 from sales.color_lookup import get_color_description
 from sales.size_lookup import get_size_description
@@ -13,6 +17,18 @@ DISCOUNT_TYPES = [
 ]
 DENOMINATIONS = [1000, 500, 200, 100, 50, 20, 10, 5, 1]
 
+
+@register.simple_tag
+def versioned_static(path):
+    """
+    Like {% static %}, plus ?v=<file modified time>. The address changes when
+    the file changes, so browsers fetch the new copy instead of a cached one.
+    """
+    url = static(path)
+    source = finders.find(path)
+    if not source:
+        return url
+    return f"{url}?v={int(os.path.getmtime(source))}"
 
 @register.simple_tag
 def denominations():

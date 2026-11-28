@@ -76,7 +76,8 @@
                 'key-ivoid': 'iVoid',
                 'key-voidtr': 'voidTr',
                 'key-ivoida': 'iVoidA',
-                'key-cwithd': 'cWithD'
+                'key-cwithd': 'cWithD',
+                'key-sman': 'sman'
             };
 
             for (const [elemId, posKeyName] of Object.entries(keyMappings)) {

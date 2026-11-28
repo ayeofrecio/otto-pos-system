@@ -15,6 +15,7 @@
     const CART_RETURN_LOOKUP_URL = "{% url 'sales:cart_return_lookup' %}";
     const CART_RETURN_IMPORT_URL = "{% url 'sales:cart_return_import' %}";
     const CASH_INOUT_URL = "{% url 'sales:cash_inout' %}";
+    const RECEIPT_REPRINT_URL = "{% url 'sales:receipt_reprint' %}";
     const CSRF_TOKEN = "{{ csrf_token }}";
     const POS_KEYS = {
     iDisc: "{{ pos_keys.pIDiscKey|escapejs }}",
@@ -35,7 +36,7 @@
     jRep: "{{ pos_keys.pJRepKey|escapejs }}",
     sOff: "{{ pos_keys.pSOffKey|escapejs }}",
     menu: "{{ pos_keys.pMenuKey|escapejs }}",
-    sman: "{{ pos_keys.pSManKey|escapejs }}",
+    sman: "{% if reprint_enabled %}{{ pos_keys.pSManKey|escapejs }}{% endif %}",
     cWithD: "{{ pos_keys.pCWithDKey|escapejs }}",
     resendTxt: "{{ pos_keys.pResendTxt|escapejs }}",
     };

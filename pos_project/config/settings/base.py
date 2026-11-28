@@ -158,6 +158,29 @@ AUDITLOG = {
 }
 
 # ---------------------------------------------------------------------------
+# Transaction archive and receipt reprint (see sales/archive.py)
+# All values are optional and can be set in .env
+# ---------------------------------------------------------------------------
+
+
+def _env_flag(name):
+    """On unless .env sets the value to 0 / false / no / off."""
+    return os.environ.get(name, '').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+# Save receipts, voids and Z-Readings as files, one folder per business year
+TRANSACTION_ARCHIVE_ENABLED = _env_flag('TRANSACTION_ARCHIVE_ENABLED')
+TRANSACTION_ARCHIVE_DIR = Path(
+    os.environ.get('TRANSACTION_ARCHIVE_DIR') or BASE_DIR / 'transaction_archive'
+)
+
+# Show the Reprint button/hotkey and allow reprinting saved receipts
+RECEIPT_REPRINT_ENABLED = _env_flag('RECEIPT_REPRINT_ENABLED')
+
+# Reloading the receipt page does not print a second (unmarked) copy
+RECEIPT_PRINT_ONCE = _env_flag('RECEIPT_PRINT_ONCE')
+
+# ---------------------------------------------------------------------------
 # Login URL for @login_required and similar decorators  
 # ---------------------------------------------------------------------------
 

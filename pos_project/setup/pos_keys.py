@@ -42,9 +42,8 @@ def get_key_code(code: str) -> str:
 
 
 def get_pos_keys() -> dict:
-    records = POSFunction.objects.filter(
-        code__in=[c.strip() for c in POS_KEY_CODES]
-    ).values('code', 'key_code')               # ← key_code not keycode
+    records = POSFunction.objects.values('code', 'key_code')  # ← key_code not keycode
 
-    lookup = {r['code'].strip(): r['key_code'].strip() for r in records}
-    return {code: lookup.get(code, '') for code in POS_KEY_CODES}
+    # Codes are matched ignoring case (e.g. seeded "pSmanKey" vs "pSManKey")
+    lookup = {r['code'].strip().lower(): r['key_code'].strip() for r in records}
+    return {code: lookup.get(code.lower(), '') for code in POS_KEY_CODES}

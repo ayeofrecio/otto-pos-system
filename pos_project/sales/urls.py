@@ -4,7 +4,7 @@ URL configuration for sales app (POS cashier).
 
 from django.urls import path
 
-from . import views
+from . import reprint_views, views
 
 app_name = "sales"
 
@@ -32,6 +32,7 @@ urlpatterns = [
     path("pay/", views.pay_view, name="pay"),
     path("pay/complete/", views.payment_complete, name="payment_complete"),
     path("receipt/", views.receipt_view, name="receipt"),
+    path("receipt/reprint/", reprint_views.receipt_reprint, name="receipt_reprint"),
     path("item-search/", views.item_search, name="item_search"),
     path("open-session/", views.open_session, name="open_session"),
     path("cash-inout/", views.cash_inout, name="cash_inout"),

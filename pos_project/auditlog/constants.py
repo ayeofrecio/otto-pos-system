@@ -35,6 +35,7 @@ class Action(TextChoices):
     Z_READ = 'Z_READ'
     CONNECTION_LOST = 'CONNECTION_LOST'
     CONNECTION_RESTORED = 'CONNECTION_RESTORED'
+    RECEIPT_REPRINT = 'RECEIPT_REPRINT'
 
 
 class Kind(TextChoices):
@@ -62,6 +63,7 @@ class Code(TextChoices):
     DRAWER_FAIL = 'DRAWER_FAIL'
     ZREAD_UPDATE_FAILED = 'ZREAD_UPDATE_FAILED'
     DB_UNAVAILABLE = 'DB_UNAVAILABLE'
+    ARCHIVE_FAILED = 'ARCHIVE_FAILED'
 
 
 class Status(TextChoices):

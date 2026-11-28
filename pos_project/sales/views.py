@@ -6,7 +6,7 @@ import os
 import datetime
 import django.utils.timezone as timezone
 from io import StringIO
-from pyexpat.errors import messages
+from django.contrib import messages
 from django.http import JsonResponse
 
 from django.db import models, transaction
@@ -23,6 +23,7 @@ from django.conf import settings
 from users.models import Users
 from users.models import POSSession, POSSessionUsers
 
+from . import archive
 from .color_lookup import get_color_description
 from .size_lookup import get_size_description
 from .decorators import require_open_session
@@ -654,6 +655,7 @@ def cashier_view(request):
         "suspended_count": suspended_count,
         "last_item": last_line,
         "pos_keys": get_pos_keys(),
+        "reprint_enabled": settings.RECEIPT_REPRINT_ENABLED,
         "z_reading_required": getattr(request, "z_reading_required", False),
         "barcode_numeric_only": _barcode_numeric_only(),
     }
@@ -1099,6 +1101,9 @@ def cart_void_transaction(request):
     _save_current_transaction_no(trans_no)
     request.session["pos_trans_no"] = _get_next_transaction_no()
     _clear_trans_disc(request)
+    _archive_void(request, archive.VOID_TRANSACTION, "VOID TRANSACTION",
+                  transaction_no=trans_no, business_date=session.business_date,
+                  approver=manager_user, items=cart_lines, total=void_total)
 
     return JsonResponse({
         "ok": True,
@@ -1205,6 +1210,9 @@ def cart_void_previous(request):
         # )
 
     audit(Action.VOID_PREVIOUS, transaction_no=receipt_no, approver=manager_user.username)
+    _archive_void(request, archive.VOID_PREVIOUS, "VOID PREVIOUS TRANSACTION",
+                  transaction_no=target.transaction_no, business_date=session.business_date,
+                  approver=manager_user, items=target.items.all(), total=target.amount_total)
     return JsonResponse({
         "ok": True,
         "void_kind": "full_transaction",
@@ -2892,6 +2900,8 @@ def payment_complete(request):
     request.session.pop("pos_trans_no", None)
     _clear_trans_disc(request)
 
+    _archive_receipt(request, current_session, request.session["last_receipt"], biz_date)
+
     # return True
     return redirect("sales:receipt")
 
@@ -3384,11 +3394,12 @@ def _get_report_footers(terminal_config):
 # RECEIPT PRINTING
 # =============================================================================
  
-def _print_receipt(printer, terminal_config, context, current_operator):
+def _print_receipt(printer, terminal_config, context, current_operator, open_drawer=True):
     """
     Stream the full customer receipt to an already-open printer connection.
     Separated from the view so it can be tested independently.
     Does NOT close the printer — the caller owns that.
+    Pass open_drawer=False for a copy that must not open the cash drawer.
     """
     paper_width = _get_paper_width(terminal_config)
     LEFT_WIDTH  = 32 if paper_width >= 48 else 22
@@ -3557,10 +3568,10 @@ def _print_receipt(printer, terminal_config, context, current_operator):
     else:
         printer.write(b"\x1b\x61\x00")
         write_line("Thank you for your purchase!")
-    write_line("\n\ndf")
+    write_line("\n\n")
  
     # ── Cash drawer pulse ─────────────────────────────────────────────────────
-    if ports.get("DRAWER"):
+    if open_drawer and ports.get("DRAWER"):
         try:
             printer.write(b"\x1b\x70\x00\x19\xfa")
         except Exception as e:
@@ -3575,11 +3586,24 @@ def _print_receipt(printer, terminal_config, context, current_operator):
 # Z-READING PRINTING  (pure utility — NOT a Django view)
 # =============================================================================
  
-def _do_print_z_reading(session, current_operator):
+def _do_print_z_reading(session, current_operator, data=None):
     """
     Print a Z-Reading report for an already-resolved POSSession object.
     Plain Python function — call it from a view after resolving the session.
+    Pass `data` to print a report already made by _build_z_reading().
     """
+    if data is None:
+        data = _build_z_reading(session, current_operator)
+
+    printer, _ = _get_printer(_get_terminal_config())
+    try:
+        printer.write(data)
+    finally:
+        printer.close()
+
+
+def _build_z_reading(session, current_operator):
+    """Return the Z-Reading report as printer bytes. Nothing is printed here."""
     terminal_config = _get_terminal_config()
     if not terminal_config:
         raise ValueError("Terminal configuration not found.")
@@ -3646,21 +3670,8 @@ def _do_print_z_reading(session, current_operator):
     net_sales             = final_gross_sales - Decimal(str(total_disc))
     total_neg_entries_amt = Decimal(str(total_neg or 0))
  
-    # TODO: replace with actual GrandTotal model lookup
     old_obj = POSTransNumber.objects.first()
-    if old_obj:
-        raw = (
-            getattr(old_obj, "grand_total", None)
-            or getattr(old_obj, "amount", None)
-            or getattr(old_obj, "value", None)
-            or getattr(old_obj, "number", None)
-        )
-        try:
-            old_grand_total = Decimal(str(raw)) if raw is not None else Decimal("0")
-        except Exception:
-            old_grand_total = Decimal("0")
-    else:
-        old_grand_total = Decimal("0")
+    old_grand_total = old_obj.grand_tot if old_obj else Decimal("0")
 
     new_grand_total = old_grand_total + gross_sales
  
@@ -3669,8 +3680,8 @@ def _do_print_z_reading(session, current_operator):
     vat_amount    = net_sales - vatable_sales
     non_vat       = Decimal("0")
  
-    # ── Open printer ──────────────────────────────────────────────────────────
-    printer, _ = _get_printer(terminal_config)
+    # ── Render into memory ───────────────────────────────────────────────────
+    printer = archive.BufferPrinter()
  
     def write_line(text=""):
         printer.write((str(text) + "\n").encode("utf-8"))
@@ -3713,115 +3724,208 @@ def _do_print_z_reading(session, current_operator):
     def center(text):
         return text.center(paper_width)
  
-    try:
-        # ── Store header ──────────────────────────────────────────────────────
-        printer.write(b"\x1b\x61\x01")
-        db_headers = list(terminal_config.headers.all().order_by("line_number"))
-        for h in db_headers:
-            write_line(h.header_text)
-        if not db_headers:
-            write_line(setup_details.header01 or "OTTO Store")
-        
-        write_line(center("\n***** Z-Reading Report *****\n"))
+    # ── Store header ──────────────────────────────────────────────────────
+    printer.write(b"\x1b\x61\x01")
+    db_headers = list(terminal_config.headers.all().order_by("line_number"))
+    for h in db_headers:
+        write_line(h.header_text)
+    if not db_headers:
+        write_line(setup_details.header01 or "OTTO Store")
+    
+    write_line(center("\n***** Z-Reading Report *****\n"))
 
-        printer.write(b"\x1b\x61\x00")
-        
-        # ── Terminal info ─────────────────────────────────────────────────────
-        write_line(f"StoreId    : {session.store_id}")
-        write_line(f"Terminal No: {session.terminal_id}")
-        write_line(f"User Id    : {current_operator}")
-        write_line(f"Date       : {session.business_date.strftime('%m/%d/%Y')}")
-        write_line(f"\nBEG. SI    : {beg_si}")
-        write_line(f"END. SI    : {end_si}\n")
- 
-        # ── Negative entries ──────────────────────────────────────────────────
-        write_line("Negative Entries")
-        write_line(neg_row("Void Line Item",   void_line_items["total"],   void_line_items["count"]))
-        write_line(neg_row("Void Transaction", void_transactions["total"], void_transactions["count"]))
-        write_line(neg_row("Void Previous",    void_previous["total"],     void_previous["count"]))
-        write_line(neg_row("Item Returns",     abs(item_returns["total"] or 0),      item_returns["count"]))
-        write_line(neg_row("Cash Withdrawal",  cash_withdrawals["total"],  cash_withdrawals["count"]))
-        separator()
-        write_line(neg_gross("Total", total_neg_entries_amt))
-        write_line("")
-        # ── Gross sales & discounts ───────────────────────────────────────────
-        write_line(neg_gross("GROSS SALES", gross_sales))
-        write_line("\nLess:Discounts")
-        write_line(neg_row("Item Disc.",     discounts_total_except_sc,       discounts_count_except_sc))
-        write_line(neg_row("Item Amt Disc.", item_amt_disc["total"],   item_amt_disc["count"]))
-        write_line(neg_row("Senior % Disc.", senior_disc["total"],     senior_disc["count"]))
-        write_line(neg_row("     Amt.Disc.", senior_amt_disc["total"], senior_amt_disc["count"]))
-        separator()
-        write_line(neg_gross("Total", total_disc))
- 
-        # ── Counts ────────────────────────────────────────────────────────────
-        write_line(f"\n{'Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>15}")
-        write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>15}")
-        separator()
- 
-        # ── Tender breakdown ──────────────────────────────────────────────────
-        for t in tender_breakdown:
-            desc = (t["tender_desc"] or t["pcode"] or "CASH").upper()
-            write_line(tendered(desc, t["total"], t["count"]))
-        # write_line(neg_row("GC SALES", gc_sales["total"], gc_sales["count"]))
-        separator()
-        write_line(neg_gross("NET SALES", net_sales))
-        # write_line("")
-        separator()
- 
-        # ── Terminal summary ──────────────────────────────────────────────────
-        write_line(center("Terminal Summary Total"))
-        printer.write(b"\x1b\x61\x00")
-        separator("=")
-        write_line(summary_row("OLD GRAND TOTAL", old_grand_total))
-        write_line(summary_row("NEW GRAND TOTAL", new_grand_total))
-        separator()
-        write_line(f"{'Total Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>13}")
-        write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>13}")
-        write_line(summary_row("Total Neg. Entries", total_neg_entries_amt))
-        write_line(summary_row("Total Gross Sales",  gross_sales))
-        write_line(summary_row("Total Discounts",    total_disc))
-        write_line(summary_row("Less Withdrawals:",  cash_withdrawals["total"] or 0))
-        write_line(summary_row("Total Daily Sales",  net_sales))
-        separator("=")
- 
-        # ── VAT summary ───────────────────────────────────────────────────────
-        write_line(summary_row("Non-Vat:",       non_vat))
-        write_line(summary_row("Vatable:",       vatable_sales))
-        write_line(summary_row("VAT Amount:", vat_amount))
-  
-        # ── Footer ────────────────────────────────────────────────────────────
-        printer.write(b"\x1b\x61\x01")
-        footers = _get_report_footers(terminal_config)
+    printer.write(b"\x1b\x61\x00")
+    
+    # ── Terminal info ─────────────────────────────────────────────────────
+    write_line(f"StoreId    : {session.store_id}")
+    write_line(f"Terminal No: {session.terminal_id}")
+    write_line(f"User Id    : {current_operator}")
+    write_line(f"Date       : {session.business_date.strftime('%m/%d/%Y')}")
+    write_line(f"\nBEG. SI    : {beg_si}")
+    write_line(f"END. SI    : {end_si}\n")
 
-        if footers:
-            for f in footers:
-                # Default alignment
+    # ── Negative entries ──────────────────────────────────────────────────
+    write_line("Negative Entries")
+    write_line(neg_row("Void Line Item",   void_line_items["total"],   void_line_items["count"]))
+    write_line(neg_row("Void Transaction", void_transactions["total"], void_transactions["count"]))
+    write_line(neg_row("Void Previous",    void_previous["total"],     void_previous["count"]))
+    write_line(neg_row("Item Returns",     abs(item_returns["total"] or 0),      item_returns["count"]))
+    write_line(neg_row("Cash Withdrawal",  cash_withdrawals["total"],  cash_withdrawals["count"]))
+    separator()
+    write_line(neg_gross("Total", total_neg_entries_amt))
+    write_line("")
+    # ── Gross sales & discounts ───────────────────────────────────────────
+    write_line(neg_gross("GROSS SALES", gross_sales))
+    write_line("\nLess:Discounts")
+    write_line(neg_row("Item Disc.",     discounts_total_except_sc,       discounts_count_except_sc))
+    write_line(neg_row("Item Amt Disc.", item_amt_disc["total"],   item_amt_disc["count"]))
+    write_line(neg_row("Senior % Disc.", senior_disc["total"],     senior_disc["count"]))
+    write_line(neg_row("     Amt.Disc.", senior_amt_disc["total"], senior_amt_disc["count"]))
+    separator()
+    write_line(neg_gross("Total", total_disc))
+
+    # ── Counts ────────────────────────────────────────────────────────────
+    write_line(f"\n{'Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>15}")
+    write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>15}")
+    separator()
+
+    # ── Tender breakdown ──────────────────────────────────────────────────
+    for t in tender_breakdown:
+        desc = (t["tender_desc"] or t["pcode"] or "CASH").upper()
+        write_line(tendered(desc, t["total"], t["count"]))
+    # write_line(neg_row("GC SALES", gc_sales["total"], gc_sales["count"]))
+    separator()
+    write_line(neg_gross("NET SALES", net_sales))
+    # write_line("")
+    separator()
+
+    # ── Terminal summary ──────────────────────────────────────────────────
+    write_line(center("Terminal Summary Total"))
+    printer.write(b"\x1b\x61\x00")
+    separator("=")
+    write_line(summary_row("OLD GRAND TOTAL", old_grand_total))
+    write_line(summary_row("NEW GRAND TOTAL", new_grand_total))
+    separator()
+    write_line(f"{'Total Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>13}")
+    write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>13}")
+    write_line(summary_row("Total Neg. Entries", total_neg_entries_amt))
+    write_line(summary_row("Total Gross Sales",  gross_sales))
+    write_line(summary_row("Total Discounts",    total_disc))
+    write_line(summary_row("Less Withdrawals:",  cash_withdrawals["total"] or 0))
+    write_line(summary_row("Total Daily Sales",  net_sales))
+    separator("=")
+
+    # ── VAT summary ───────────────────────────────────────────────────────
+    write_line(summary_row("Non-Vat:",       non_vat))
+    write_line(summary_row("Vatable:",       vatable_sales))
+    write_line(summary_row("VAT Amount:", vat_amount))
+
+    # ── Footer ────────────────────────────────────────────────────────────
+    printer.write(b"\x1b\x61\x01")
+    footers = _get_report_footers(terminal_config)
+
+    if footers:
+        for f in footers:
+            # Default alignment
+            align_cmd = b"\x1b\x61\x00"  # left
+
+            if f.is_centered:
+                align_cmd = b"\x1b\x61\x01"  # center
+            elif f.is_left_align:
                 align_cmd = b"\x1b\x61\x00"  # left
 
-                if f.is_centered:
-                    align_cmd = b"\x1b\x61\x01"  # center
-                elif f.is_left_align:
-                    align_cmd = b"\x1b\x61\x00"  # left
+            printer.write(align_cmd)
+            write_line(f.footer_text)
 
-                printer.write(align_cmd)
-                write_line(f.footer_text)
-
-            # Always reset to left after all footers
-            printer.write(b"\x1b\x61\x00")
-            write_line("\n\n\n\n\n\n")
-        else:
-            write_line("Thank you!")
+        # Always reset to left after all footers
         printer.write(b"\x1b\x61\x00")
+        write_line("\n\n\n\n\n\n")
+    else:
+        write_line("Thank you!")
+    printer.write(b"\x1b\x61\x00")
 
 
-        # ── Feed & cut ────────────────────────────────────────────────────────
-        printer.write(b"\x1d\x56\x00")
+    # ── Feed & cut ────────────────────────────────────────────────────────
+    printer.write(b"\x1d\x56\x00")
+
+    return printer.data
  
-    finally:
-        printer.close()
  
- 
+# =============================================================================
+# RECEIPT CONTEXT AND FILE ARCHIVE  (see sales/archive.py)
+# =============================================================================
+
+def _build_receipt_context(receipt, terminal_config, session, current_operator):
+    """Receipt data used by the screen, the printer and the saved copy."""
+    tender_lines = receipt.get("tender_lines") or []
+    if not tender_lines and receipt.get("tender"):
+        tender_lines = [{
+            "desc":    receipt["tender"],
+            "amount":  receipt.get("amount_tendered", receipt["total"]),
+            "is_cash": receipt.get("is_cash", False),
+        }]
+
+    return {
+        "transaction_no":   receipt["transaction_no"],
+        "date":             receipt["date"],
+        "time":             receipt["time"],
+        "subtotal":         receipt.get("subtotal", receipt["total"]),
+        "trans_disc_pct":   receipt.get("trans_disc_pct", "0"),
+        "trans_disc_label": receipt.get("trans_disc_label", ""),
+        "trans_disc_amt":   receipt.get("trans_disc_amt", "0"),
+        "total":            receipt["total"],
+        "total_items_sold":     receipt.get("total_items_sold", 0),
+        "total_items_returned": receipt.get("total_items_returned", 0),
+        "tender":           receipt.get("tender", ""),
+        "tender_lines":     tender_lines,
+        "is_cash":          receipt.get("is_cash", False),
+        "amount_tendered":  receipt.get("amount_tendered", ""),
+        "change_amount":    receipt.get("change_amount", ""),
+        "lines":            receipt["lines"],
+        "headers":          list(terminal_config.headers.all().order_by("line_number")),
+        "footers":          _get_customer_footers(terminal_config),
+        "cashier_name":     current_operator.get_full_name() or current_operator.username,
+        "store_id":         session.store_id,
+        "store_name":       terminal_config.store_name or "OTTO Store",
+        "vat_exempt":       receipt.get("vat_exempt", ""),
+        "vatable_amount":   receipt.get("vatable_amount", ""),
+        "vat_amount":       receipt.get("vat_amount", ""),
+        "vat_rate": "{:.0%}".format(float(receipt.get("vat_rate", "0.12") or "0.12")),
+    }
+
+
+def _archive_receipt(request, session, receipt, business_date):
+    """Save a file copy of a completed sale or refund. Never raises."""
+    def build():
+        terminal_config = _get_terminal_config()
+        context = _build_receipt_context(receipt, terminal_config, session, request.user)
+        copy = archive.BufferPrinter()
+        _print_receipt(copy, terminal_config, context, request.user, open_drawer=False)
+        return archive.escpos_to_text(copy.data, _get_paper_width(terminal_config)), copy.data
+
+    kind = archive.REFUND if Decimal(receipt["total"]) < 0 else archive.SALE
+    archive.archive_document(
+        kind, receipt["transaction_no"], business_date=business_date,
+        store_id=STORE_ID, terminal_id=TERMINAL_ID, build=build,
+    )
+
+
+def _archive_void(request, kind, title, *, transaction_no, business_date,
+                  approver, items, total):
+    """Save a file copy of a voided transaction. Never raises."""
+    def build():
+        terminal_config = _get_terminal_config()
+        text = archive.build_void_slip(
+            title=title,
+            header_lines=[h.header_text for h in terminal_config.headers.all()] if terminal_config else [],
+            transaction_no=transaction_no,
+            cashier=request.user.username,
+            approver=approver.username,
+            items=items,
+            total=total,
+            width=_get_paper_width(terminal_config) if terminal_config else 40,
+        )
+        return text, None
+
+    archive.archive_document(
+        kind, transaction_no, business_date=business_date,
+        store_id=STORE_ID, terminal_id=TERMINAL_ID, build=build,
+    )
+
+
+def _archive_z_reading(session, data, printed):
+    """Save a file copy of a Z-Reading. Never raises."""
+    def build():
+        width = _get_paper_width(_get_terminal_config())
+        return archive.escpos_to_text(data, width), data
+
+    kind = archive.Z_READING if printed else archive.Z_READING_UNPRINTED
+    archive.archive_document(
+        kind, f"S{session.id:06d}", business_date=session.business_date,
+        store_id=session.store_id, terminal_id=session.terminal_id, build=build,
+    )
+
+
 # =============================================================================
 # VIEWS
 # =============================================================================
@@ -3842,72 +3946,29 @@ def receipt_view(request):
         return redirect("sales:pos_cashier")
  
     terminal_config = _get_terminal_config()
- 
-    # setup_details = _get_store_details()
- 
-    tender_lines = receipt.get("tender_lines") or []
-    if not tender_lines and receipt.get("tender"):
-        tender_lines = [{
-            "desc":    receipt["tender"],
-            "amount":  receipt.get("amount_tendered", receipt["total"]),
-            "is_cash": receipt.get("is_cash", False),
-        }]
-    
-    context = {
-#         "store_name":       (setup_details.header01 if setup_details else "") or "OTTO Store",
-        "store_name":       terminal_config.store_name or "OTTO Store",
-        "transaction_no":   receipt["transaction_no"],
-        "date":             receipt["date"],
-        "time":             receipt["time"],
-        "subtotal":         receipt.get("subtotal", receipt["total"]),
-        "trans_disc_pct":   receipt.get("trans_disc_pct", "0"),
-        "trans_disc_label": receipt.get("trans_disc_label", ""),
-        "trans_disc_amt":   receipt.get("trans_disc_amt", "0"),
-        "total":            receipt["total"],
-        "total_items_sold":     receipt.get("total_items_sold", 0),
-        "total_items_returned":     receipt.get("total_items_returned", 0),
-        "tender":           receipt.get("tender", ""),
-        "tender_lines":     tender_lines,
-        "is_cash":          receipt.get("is_cash", False),
-        "amount_tendered":  receipt.get("amount_tendered", ""),
-        "change_amount":    receipt.get("change_amount", ""),
-        "lines":            receipt["lines"],
-        # "assisted_by":      receipt.get["salesperson"] or ""
-#         "headers":      list(terminal_config.headers.all().order_by("line_number")) if terminal_config else [],
-#         "footers":      _get_customer_footers(terminal_config) if terminal_config else [],
-#         "cashier_name": session.cashier.get_full_name() or session.cashier.username,
-        "headers":      list(terminal_config.headers.all().order_by("line_number")),
-        "footers":      _get_customer_footers(terminal_config),
-        "cashier_name": current_operator.get_full_name() or current_operator.username,
-        "store_id":     session.store_id,
-        "store_name":   terminal_config.store_name or "OTTO Store",
-        "vat_exempt":    receipt.get("vat_exempt", ""),
-        "vatable_amount": receipt.get("vatable_amount", ""),
-        "vat_amount": receipt.get("vat_amount", ""),
-        "vat_rate": "{:.0%}".format(float(receipt.get("vat_rate", "0.12") or "0.12")),
+    context = _build_receipt_context(receipt, terminal_config, session, current_operator)
 
-    }
- 
-    printer = None
-    try:
-#         if terminal_config:
-#             printer, _ = _get_printer(terminal_config)
-#             _print_receipt(printer, terminal_config, context, session)
-        printer, _ = _get_printer(terminal_config)
-        _print_receipt(printer, terminal_config, context, current_operator)
-    except NotImplementedError as e:
-        log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Printer not supported: {e}",
-                      exc=e, entity="receipt", entity_id=context.get("transaction_no", ""))
-    except Exception as e:
-        log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Printer error: {e}",
-                      exc=e, entity="receipt", entity_id=context.get("transaction_no", ""))
-    finally:
-        if printer is not None:
-            try:
-                printer.close()
-            except Exception:
-                pass
- 
+    # A page reload must not print a second, unmarked copy. Use Reprint instead.
+    if not (settings.RECEIPT_PRINT_ONCE and receipt.get("printed")):
+        printer = None
+        try:
+            printer, _ = _get_printer(terminal_config)
+            _print_receipt(printer, terminal_config, context, current_operator)
+            receipt["printed"] = True
+            request.session["last_receipt"] = receipt
+        except NotImplementedError as e:
+            log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Printer not supported: {e}",
+                          exc=e, entity="receipt", entity_id=context.get("transaction_no", ""))
+        except Exception as e:
+            log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Printer error: {e}",
+                          exc=e, entity="receipt", entity_id=context.get("transaction_no", ""))
+        finally:
+            if printer is not None:
+                try:
+                    printer.close()
+                except Exception:
+                    pass
+
     return render(request, "sales/receipt.html", context)
  
  
@@ -4248,17 +4309,22 @@ def close_session(request):
     # aggregated transaction data (closing only changes status, not records).
     z_print_error = None
     closed_session = None
+    z_report = None
     try:
         # Re-fetch so _do_print_z_reading gets a fully up-to-date object
         # (session.close() may have mutated fields like closed_at, status).
         closed_session = POSSession.objects.select_related("opened_by").get(
             id=session.id
         )
-        _do_print_z_reading(closed_session, current_operator=user)
+        z_report = _build_z_reading(closed_session, user)
+        _do_print_z_reading(closed_session, current_operator=user, data=z_report)
     except Exception as e:
         log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Z-Reading print failed after session close: {e}",
                       exc=e, entity="z_reading", entity_id=session.pk)
         z_print_error = str(e)
+
+    if z_report is not None:
+        _archive_z_reading(closed_session, z_report, printed=z_print_error is None)
 
     # Step 3: Update POSTransNumber + AccountingSummary
     # Only runs when the print succeeded, keeping paper and DB in sync.
