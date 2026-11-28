@@ -1,0 +1,15 @@
+<form class="filters" method="get">
+  <label>Date from <input type="date" name="date_from" value="{{ filters.date_from|date:'Y-m-d' }}"></label>
+  <label>Date to <input type="date" name="date_to" value="{{ filters.date_to|date:'Y-m-d' }}"></label>
+  <label>Terminal (blank = all)
+    <input type="text" name="terminal" value="{{ filters.terminal_id }}" maxlength="3" size="6" list="terminals">
+  </label>
+  <datalist id="terminals">{% for terminal in terminals %}<option value="{{ terminal }}">{% endfor %}</datalist>
+  <button type="submit" class="primary">Apply</button>
+  <span class="presets">
+    {% for label, preset_query, active in presets %}
+      <a class="btn{% if active %} primary{% endif %}" href="?{{ preset_query }}">{{ label }}</a>
+    {% endfor %}
+  </span>
+</form>
+{% if error %}<p class="card alert" role="alert">{{ error }}</p>{% endif %}

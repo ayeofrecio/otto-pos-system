@@ -1,0 +1,50 @@
+{% extends "reports/_base.html" %}
+
+{% block title %}{{ definition.title }}{% endblock %}
+
+{% block content %}
+<h1>{{ definition.code }} · {{ definition.title }}</h1>
+{% include "reports/_filters.html" %}
+
+{% if report %}
+<div class="card">
+  {% for line in identity.header_lines %}<div><strong>{{ line }}</strong></div>{% endfor %}
+  {% for line in meta_lines %}<div class="muted">{{ line }}</div>{% endfor %}
+  <div class="actions">
+    <a class="btn primary" href="?{{ query }}&amp;fmt=pdf" target="_blank" rel="noopener">PDF</a>
+    <a class="btn" href="?{{ query }}&amp;fmt=csv">Download CSV</a>
+  </div>
+</div>
+
+<h2>{{ report.rows|length }} row{{ report.rows|length|pluralize }}</h2>
+{% if rows %}
+  <div class="wrap">
+    <table>
+      <thead>
+        <tr>{% for column in report.columns %}<th{% if column.kind == "money" or column.kind == "count" %} class="num"{% endif %}>{{ column.label }}</th>{% endfor %}</tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+          <tr>{% for text, numeric in row %}<td{% if numeric %} class="num"{% endif %}>{{ text }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+      {% if totals %}
+        <tfoot><tr>{% for text, numeric in totals %}<td{% if numeric %} class="num"{% endif %}>{{ text }}</td>{% endfor %}</tr></tfoot>
+      {% endif %}
+    </table>
+  </div>
+  {% if hidden_rows %}<p class="muted">Showing the first rows only; {{ hidden_rows }} more are in the PDF and CSV. Totals cover everything.</p>{% endif %}
+{% else %}
+  <p class="card">No data for the selected filters.</p>
+{% endif %}
+
+{% if summary %}
+  <h2>Totals by type</h2>
+  <div class="card">
+    {% for label, amount in summary %}<div>{{ label }}: <strong>{{ amount }}</strong></div>{% endfor %}
+  </div>
+{% endif %}
+
+{% for note in report.notes %}<p class="muted">{{ note }}</p>{% endfor %}
+{% endif %}
+{% endblock %}

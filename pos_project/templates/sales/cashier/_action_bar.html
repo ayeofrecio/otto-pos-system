@@ -68,6 +68,14 @@
         </button>
 
         <!-- Admin -->
+        {% if can_view_reports %}
+        <button type="button" class="btn-fn btn-fn-blue" id="reports-btn"
+            onclick="window.open('{% url 'reports_home' %}', '_blank', 'noopener')"
+            title="Sales and BIR reports">
+            <span class="fn-key" id="key-jrep">RPTS</span><span class="fn-label">Reports</span>
+        </button>
+        {% endif %}
+
         <button type="button" class="btn-fn btn-fn-red" onclick="openCloseTransModal()"
             title="Close cashier session">
             <span class="fn-key">CLS</span><span class="fn-label">Close Session</span>

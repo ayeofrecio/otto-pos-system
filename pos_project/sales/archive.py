@@ -160,6 +160,20 @@ def find_receipt(store_id, terminal_id, transaction_no):
     return max(matches)[1] if matches else None
 
 
+_Z_NAME = re.compile(
+    r"(?P<store>[^-_]+)-(?P<terminal>[^_]+)_S(?P<session>\d+)"
+    r"_(?P<kind>ZREAD(?:_UNPRINTED)?)_(?P<saved>\d{8}_\d{6})(?:_\d+)?"
+)
+
+
+def list_z_readings():
+    """(.prn path, name parts) for every saved Z-Reading."""
+    for path in Path(settings.TRANSACTION_ARCHIVE_DIR).glob("*/*_ZREAD*.prn"):
+        match = _Z_NAME.fullmatch(path.stem)
+        if match:
+            yield path, match.groupdict()
+
+
 def _centered_block(banner_lines) -> bytes:
     text = "".join(f"{line}\n" for line in banner_lines).encode("utf-8")
     return _ALIGN_CENTER + text + _ALIGN_LEFT

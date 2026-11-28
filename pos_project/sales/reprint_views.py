@@ -34,6 +34,40 @@ def _was_voided(transaction_no):
     ).exists()
 
 
+def reprint_banner(request, manager, *extra) -> list:
+    """The lines printed at the top of any reprinted document."""
+    return [
+        "*** REPRINT ***",
+        f"Reprinted: {datetime.datetime.now():%m/%d/%Y %I:%M %p}",
+        f"By: {request.user.username}",
+        f"Approved: {manager.username}",
+        *extra,
+    ]
+
+
+def send_to_printer(data: bytes):
+    """Print saved bytes. Returns the terminal configuration used."""
+    terminal_config = views._get_terminal_config()
+    printer, _ = views._get_printer(terminal_config)
+    try:
+        printer.write(data)
+    finally:
+        printer.close()
+    return terminal_config
+
+
+def file_reprint_copy(data, ref, *, terminal_config, business_date, store_id, terminal_id):
+    """Keep a readable copy of what was just reprinted. Never raises."""
+    def build():
+        width = views._get_paper_width(terminal_config)
+        return archive.escpos_to_text(data, width), None
+
+    archive.archive_document(
+        archive.REPRINT, ref, business_date=business_date,
+        store_id=store_id, terminal_id=terminal_id, build=build,
+    )
+
+
 @login_required
 @require_open_session
 @require_http_methods(["POST"])
@@ -57,23 +91,10 @@ def receipt_reprint(request):
 
         title = "*** REPRINT ***"
         voided = ["*** VOIDED ***"] if _was_voided(transaction_no) else []
-        top_banner = [
-            title,
-            f"Reprinted: {datetime.datetime.now():%m/%d/%Y %I:%M %p}",
-            f"By: {request.user.username}",
-            f"Approved: {manager.username}",
-            *voided,
-        ]
         data = saved_file.read_bytes()
         data = archive.add_middle_banner(data, [title, *voided])
-        data = archive.add_reprint_banner(data, top_banner)
-
-        terminal_config = views._get_terminal_config()
-        printer, _ = views._get_printer(terminal_config)
-        try:
-            printer.write(data)
-        finally:
-            printer.close()
+        data = archive.add_reprint_banner(data, reprint_banner(request, manager, *voided))
+        terminal_config = send_to_printer(data)
     except Exception as e:
         log_exception(Kind.DEVICE, Code.PRINTER_FAIL, f"Receipt reprint failed: {e}",
                       exc=e, entity="receipt", entity_id=transaction_no,
@@ -83,14 +104,9 @@ def receipt_reprint(request):
     audit(Action.RECEIPT_REPRINT, transaction_no=transaction_no,
           approver=manager.username, file=saved_file.name)
 
-    # Readable copy of what was just printed (never raises)
-    def build():
-        width = views._get_paper_width(terminal_config)
-        return archive.escpos_to_text(data, width), None
-
-    archive.archive_document(
-        archive.REPRINT, transaction_no,
+    file_reprint_copy(
+        data, transaction_no, terminal_config=terminal_config,
         business_date=views.get_current_session(request).business_date,
-        store_id=views.STORE_ID, terminal_id=views.TERMINAL_ID, build=build,
+        store_id=views.STORE_ID, terminal_id=views.TERMINAL_ID,
     )
     return JsonResponse({"ok": True, "receipt_no": transaction_no})

@@ -7,10 +7,12 @@ WeasyPrint renders HTML templates to PDF and streams the response.
 
 from django.http import HttpResponse, Http404
 from django.utils import timezone
-from django.contrib.auth.decorators import login_required
 
 # from weasyprint import HTML
 
+from auditlog.api import audit
+from auditlog.constants import Action
+from users.decorators import manager_required
 from users.models import POSSession
 from .services.series_report import build_series_report
 
@@ -86,7 +88,7 @@ DEFAULT_PAPER = "a4"
 
 
 
-@login_required
+@manager_required
 def series_report(request):
     """
     GET /reports/series/?session_id=<id>&paper=<a4|letter|long>
@@ -115,6 +117,7 @@ def series_report(request):
  
     # -- Render PDF --
     pdf_bytes = build_series_pdf(ctx, paper=paper)
+    audit(Action.REPORT_RUN, report="series", format="pdf", session_id=int(session_id))
  
     # -- Filename: series_<store>_<terminal>_<date>.pdf --
     filename = (

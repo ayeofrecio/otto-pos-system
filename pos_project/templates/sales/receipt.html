@@ -84,7 +84,7 @@
     </div>
     <div class="r-lr">
         <span>VAT-Exempt</span>
-        <span> {%if vat_exempt_amount%} {{vat_exempt_amount|floatformat:2}} {% else %} 0.00 {% endif%}</span>
+        <span> {% if vat_exempt %}{{ vat_exempt|floatformat:2 }}{% else %}0.00{% endif %}</span>
     </div>
 
         <div class="r-lr">

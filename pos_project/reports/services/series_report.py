@@ -24,6 +24,7 @@ from sales.models import (
 )
 from users.models import POSSession
 from sales.pos_constants import VOID_TRANSACTION_TYPES_ALL
+from sales.vat import vat_fraction
 
 
 # ---------------------------------------------------------------------------
@@ -162,7 +163,7 @@ def build_series_report(session_id: int) -> dict:
         "store_id":      session.store_id,
         "terminal_id":   session.terminal_id,
         "business_date": session.business_date,
-        "vat_rate":      terminal.vat,
+        "vat_rate":      vat_fraction(terminal.vat),
 
         # Session info
         "session":       session,

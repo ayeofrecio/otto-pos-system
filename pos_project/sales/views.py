@@ -62,6 +62,9 @@ from .pos_constants import (
 from sales.services import import_products_from_csv
 from setup.pos_keys import get_pos_keys
 from sales.helper import update_z_reading_db, utcnow
+from sales import figures, readings
+from sales.vat import vat_breakdown, vat_fraction
+from users.decorators import can_view_reports
 from auditlog.api import audit, log_exception, get_logger
 from auditlog.constants import Action, Kind, Code
 
@@ -477,10 +480,29 @@ def admin_posnbr_init(request):
     )
 
 
-# Constants
-terminal_config = _get_terminal_config()
-VAT_RATE = terminal_config.vat if terminal_config and terminal_config.vat else Decimal("0.12")
-# VAT_RATE = Decimal("0.12")
+def _get_vat_rate():
+    """This terminal's VAT rate as a fraction (0.12)."""
+    config = TerminalConfiguration.objects.filter(
+        store_id=STORE_ID, terminal_id=TERMINAL_ID
+    ).first()
+    return vat_fraction(config.vat if config else None)
+
+
+def _cart_vat(cart_lines, trans_disc_amt, rate):
+    """VAT breakdown of a cart. Tax codes come from the item master."""
+    item_codes = dict(
+        Item.objects.filter(icode__in={line.item_code for line in cart_lines})
+        .values_list("icode", "tax_code")
+    )
+    return vat_breakdown(
+        (
+            ((line.item_tax_code or item_codes.get(line.item_code) or "V").upper(),
+             line.item_price_ext or Decimal("0"))
+            for line in cart_lines
+        ),
+        trans_disc_amt,
+        rate,
+    )
 
 # ---------------------------------------------------------------------------
 # Open session view
@@ -656,6 +678,7 @@ def cashier_view(request):
         "last_item": last_line,
         "pos_keys": get_pos_keys(),
         "reprint_enabled": settings.RECEIPT_REPRINT_ENABLED,
+        "can_view_reports": can_view_reports(request.user),
         "z_reading_required": getattr(request, "z_reading_required", False),
         "barcode_numeric_only": _barcode_numeric_only(),
     }
@@ -2580,9 +2603,6 @@ def payment_complete(request):
     NOW WITH CLIPPER-STYLE TRANSACTION LOGGING
     """
     # vat constants for transaction logging - not actually used in current calculations but stored for reference
-    vatable_gross = Decimal("0")
-    vat_exempt    = Decimal("0")
-    zero_rated    = Decimal("0")
     total_items_sold     = Decimal("0")
     total_items_returned = Decimal("0")
     user_id = _get_user_id(request)
@@ -2641,19 +2661,11 @@ def payment_complete(request):
             total_items_returned += qty
         else:
             total_items_sold += qty
-        ext = line.item_price_ext or Decimal("0")
-        tax_code = (line.item_tax_code or "V").upper()
-        if tax_code == "V":
-            vatable_gross += ext
-        elif tax_code == "E":
-            vat_exempt += ext
-        elif tax_code == "Z":
-            zero_rated += ext
-        else:
-            vatable_gross += ext
 
-    vatable_net = (vatable_gross / (1 + VAT_RATE)).quantize(Decimal("0.0001"))
-    vat_amount  = (vatable_gross - vatable_net).quantize(Decimal("0.0001"))
+    vat_rate = _get_vat_rate()
+    breakdown = _cart_vat(cart_lines_list, trans_disc_amt, vat_rate)
+    vatable_net, vat_amount = breakdown.vatable, breakdown.vat
+    vat_exempt, zero_rated = breakdown.exempt, breakdown.zero_rated
 
 
     # --- Build tender summary ---
@@ -2729,7 +2741,7 @@ def payment_complete(request):
             trans_disc_label=trans_disc.get("label", ""),
             trans_disc_amount=trans_disc_amt,
 
-            vat_rate=VAT_RATE,
+            vat_rate=vat_rate,
             vatable_amount=vatable_net,    
             vat_amount=vat_amount,           
             vat_exempt_amount=vat_exempt,
@@ -2853,7 +2865,7 @@ def payment_complete(request):
         "change_amount": str(change_amount),
         "is_return_only": all_lines_return,
         "is_exchange": has_return_lines and not all_lines_return,
-        "vat_rate":       str(VAT_RATE),
+        "vat_rate":       str(vat_rate),
         "vatable_amount": str(vatable_net),
         "vat_amount":     str(vat_amount),
         "vat_exempt":     str(vat_exempt),
@@ -2961,9 +2973,6 @@ def _session_close_totals(session):
     # --- Base querysets scoped to this session ---
     session_headers = TransactionHeader.objects.filter(session_id=session.id)
     # session_items   = TransactionItem.objects.filter(header__session_id=session.id)
-    session_items = TransactionItem.objects.filter(
-        header__session_id=session.id
-    ).exclude(header__transaction_type__in=VOID_TRANSACTION_TYPES_ALL)
     session_payments = Payment.objects.filter(header__session_id=session.id)
 
     # --- Void transactions ---
@@ -2984,47 +2993,9 @@ def _session_close_totals(session):
         total=Sum("amount_total")
     )["total"] or Decimal("0")
 
-    # --- Sales (exclude voids and pure returns) ---
-    sale_headers = session_headers.exclude(
-        transaction_type__in=VOID_TRANSACTION_TYPES_ALL
-    ).exclude(return_code=TAG_ITEM_RETURN)
+    # Sales figures are the ones the Z-Reading prints.
+    sales = figures.session_totals(session)
 
-    # Item-level discounts from sale items only
-    item_discounts = session_items.filter(
-        header__transaction_type__in=["S", ""]  # normal sale type
-    ).exclude(
-        header__return_code=TAG_ITEM_RETURN
-    ).aggregate(
-        total=Sum(
-            models.ExpressionWrapper(
-                models.F("item_discount") * models.F("item_qty"),
-                output_field=models.DecimalField()
-            )
-        )
-    )["total"] or Decimal("0")
-
-    # gross_sales = session_items.aggregate(
-    #     total=Sum("item_price")
-    # )["total"] or Decimal("0")
-    # item_price_ext is already net of item discounts (and carries returns)
-    items_net = session_items.aggregate(
-        total=Sum("item_price_ext")
-    )["total"] or Decimal("0")
-    # gross_sales = items_net + item_discounts
-
-    total_change = sale_headers.aggregate(
-        total=Sum("change_amount")
-    )["total"] or Decimal("0")
-
-    total_discounts = sale_headers.aggregate(
-        total=Sum("trans_disc_amount")
-    )["total"] or Decimal("0")
-
-
-
-    total_discounts += item_discounts
-    gross_sales = items_net + item_discounts
-    
     # --- Cash tender breakdown ---
     paid_in_cash = session_payments.filter(
         pcode__in=cash_tender_codes,
@@ -3053,7 +3024,6 @@ def _session_close_totals(session):
         .order_by("tender_desc")
     )
     # cash = paid_in_cash - cash_returned - total_change
-    final_gross_sale = gross_sales 
     # final_gross_sale = gross_sales + (return_amount*return_count)
     # total_mid_cash_in = (
     #     CashInOut.objects.filter(session=session, movement_type=CashInOut.TYPE_IN)
@@ -3077,8 +3047,6 @@ def _session_close_totals(session):
         # - total_change
     )
     net_worth     = expected_cash + credit_debit_total
-    # net_sales = final_gross_sale - total_discounts
-    net_sales = gross_sales - total_discounts
 
     return {
         "cash_fund": session.opening_cash,
@@ -3089,9 +3057,9 @@ def _session_close_totals(session):
         "cash_on_hand": expected_cash,
         "credit_debit_cash": credit_debit_total,
         "credit_debit_cash_list": credit_debit_breakdown,
-        "gross_sales": final_gross_sale,
-        "total_discounts": total_discounts,
-        "net_sales": net_sales,
+        "gross_sales": sales.gross,
+        "total_discounts": sales.discounts,
+        "net_sales": sales.net,
         "net_worth": net_worth,
         "void_count": void_count,
         "void_amount": abs(void_amount),
@@ -3604,236 +3572,27 @@ def _do_print_z_reading(session, current_operator, data=None):
 
 def _build_z_reading(session, current_operator):
     """Return the Z-Reading report as printer bytes. Nothing is printed here."""
+    return _build_reading(readings.Z_READING, session, current_operator)
+
+
+def _build_reading(kind, session, current_operator):
+    """X or Z printout of a session as printer bytes."""
     terminal_config = _get_terminal_config()
     if not terminal_config:
         raise ValueError("Terminal configuration not found.")
- 
-    setup_details = _get_store_details()
-    paper_width   = _get_paper_width(terminal_config)
- 
-    # ── Aggregate session data ────────────────────────────────────────────────
-    headers_qs = TransactionHeader.objects.filter(session=session)
- 
-    si_numbers = headers_qs.order_by("transaction_no").values_list("transaction_no", flat=True)
-    beg_si = si_numbers.first() or "00000000"
-    end_si = si_numbers.last()  or "00000000"
- 
-    void_line_items   = headers_qs.filter(transaction_type__in=[TRTYPE_VOID_ITEM, TRTYPE_VOID_ITEM_LEGACY]).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    void_transactions = headers_qs.filter(transaction_type__in=[TRTYPE_VOID_TRANS, TRTYPE_VOID_TRANS_LEGACY]).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    void_previous     = headers_qs.filter(transaction_type=TRTYPE_VOID_PREVIOUS).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    item_returns      = headers_qs.filter(return_code="R").aggregate(total=Sum("items__item_price_ext"),      count=Count("id"))
-    cash_withdrawals  = Payment.objects.filter(header__session=session, pcode="CW").aggregate(total=Sum("amount"), count=Count("id"))
- 
-    total_neg = sum(filter(None, [
-        abs(void_line_items["total"]) if void_line_items["total"] else None,
-        abs(void_transactions["total"]) if void_transactions["total"] else None,
-        abs(void_previous["total"]) if void_previous["total"] else None,
-        abs(item_returns["total"]) if item_returns["total"] else None,
-        abs(cash_withdrawals["total"]) if cash_withdrawals["total"] else None,
-    ]))
- 
-    sales_headers = headers_qs.exclude(transaction_type__in=VOID_TRANSACTION_TYPES_ALL).exclude(return_code="R")
-     # my additions
-    item_returns_orig_price      = headers_qs.filter(return_code="R").aggregate(total=Sum("items__item_price"),      count=Count("id"))
-    gross_sales = (
-        TransactionItem.objects.filter(header__in=headers_qs)
-        .aggregate(total=Sum("item_price_ext"))["total"] or Decimal("0")
+
+    header_lines = [h.header_text for h in terminal_config.headers.all().order_by("line_number")]
+    posnbr = POSTransNumber.objects.first()
+    return readings.render(
+        kind, session, current_operator,
+        totals=figures.session_totals(session),
+        withdrawals=figures.cash_withdrawals(session),
+        old_grand_total=posnbr.grand_tot if posnbr else Decimal("0"),
+        header_lines=header_lines or [terminal_config.store_name or "OTTO Store"],
+        footers=_get_report_footers(terminal_config),
+        width=_get_paper_width(terminal_config),
     )
 
-    item_disc       = TransactionItem.objects.filter(header__in=sales_headers, discount_code="EMP").aggregate(total=Sum("item_discount"), count=Count("id"))
-    pwd_disc       = TransactionItem.objects.filter(header__in=sales_headers, discount_code="PWD").aggregate(total=Sum("item_discount"), count=Count("id"))
-    item_amt_disc   = TransactionItem.objects.filter(header__in=sales_headers, discount_code="IA").aggregate(total=Sum("item_discount"), count=Count("id"))
-    senior_disc     = TransactionItem.objects.filter(header__in=sales_headers, discount_code="SC").aggregate(total=Sum("item_discount"), count=Count("id"))
-    senior_amt_disc = TransactionItem.objects.filter(header__in=sales_headers, discount_code="SA").aggregate(total=Sum("item_discount"), count=Count("id"))
-
-    discounts_total_except_sc = (item_disc["total"] or 0) + (pwd_disc["total"] or 0)
-    discounts_count_except_sc = (item_disc["count"] or 0) + (pwd_disc["count"] or 0)
-
-    total_disc = sum(filter(None, [
-        item_disc["total"], item_amt_disc["total"],
-        senior_disc["total"], senior_amt_disc["total"], pwd_disc["total"],
-    ]))
- 
-    customer_count   = sales_headers.aggregate(total=Sum("customer_count"))["total"] or 0
-    total_items_sold = TransactionItem.objects.filter(header__in=sales_headers).aggregate(total=Sum("item_qty"))["total"] or 0
- 
-    tender_breakdown = (
-        Payment.objects.filter(header__in=sales_headers)
-        .values("tender_desc", "pcode")
-        .annotate(total=Sum("amount"), count=Count("id"))
-        .order_by("tender_desc")
-    )
-    gc_sales = Payment.objects.filter(header__in=sales_headers, pcode="GC").aggregate(total=Sum("amount"), count=Count("id"))
- 
-    item_returns_orig_price_total = item_returns_orig_price["total"] or Decimal("0")
-    final_gross_sales = gross_sales - Decimal(str(item_returns_orig_price_total or 0))
-    net_sales             = final_gross_sales - Decimal(str(total_disc))
-    total_neg_entries_amt = Decimal(str(total_neg or 0))
- 
-    old_obj = POSTransNumber.objects.first()
-    old_grand_total = old_obj.grand_tot if old_obj else Decimal("0")
-
-    new_grand_total = old_grand_total + gross_sales
- 
-    # VAT_RATE      = Decimal("0.12")
-    vatable_sales = net_sales / (1 + VAT_RATE)
-    vat_amount    = net_sales - vatable_sales
-    non_vat       = Decimal("0")
- 
-    # ── Render into memory ───────────────────────────────────────────────────
-    printer = archive.BufferPrinter()
- 
-    def write_line(text=""):
-        printer.write((str(text) + "\n").encode("utf-8"))
- 
-    def separator(char="-"):
-        write_line(char * paper_width)
- 
-    def fmt_count(val):
-        try:
-            return f"{int(val):>5}"
-        except (TypeError, ValueError):
-            return f"{'0':>5}"
- 
-    def neg_row(label, amount, count):
-        return (
-            f"     {label:<{paper_width - 21}}"
-            f"{float(amount or 0):>10,.2f}"
-            f"{int(count or 0):>5}"
-        )
- 
-    def tendered(label, amount, count):
-        return (
-            f"{label:<{paper_width - 25}}"
-            f"{float(amount or 0):>18,.2f}"
-            f"{int(count or 0):>6}"
-        )
- 
-    def summary_row(label, amount, count=None):
-        amt_str = f"{float(amount or 0):>10,.2f}"
-        if count is not None:
-            return f"{label:<{paper_width - 14}}{amt_str}{int(count):>5}"
-        return f"{label:<{paper_width - 13}}{amt_str}"
- 
-    def neg_gross(label, amount, count=None):
-        amt_str = f"{float(amount or 0):>10,.2f}"
-        if count is not None:
-            return f"{label:<{paper_width - 14}}{amt_str}{int(count):>5}"
-        return f"{label:<{paper_width - 16}}{amt_str}"
- 
-    def center(text):
-        return text.center(paper_width)
- 
-    # ── Store header ──────────────────────────────────────────────────────
-    printer.write(b"\x1b\x61\x01")
-    db_headers = list(terminal_config.headers.all().order_by("line_number"))
-    for h in db_headers:
-        write_line(h.header_text)
-    if not db_headers:
-        write_line(setup_details.header01 or "OTTO Store")
-    
-    write_line(center("\n***** Z-Reading Report *****\n"))
-
-    printer.write(b"\x1b\x61\x00")
-    
-    # ── Terminal info ─────────────────────────────────────────────────────
-    write_line(f"StoreId    : {session.store_id}")
-    write_line(f"Terminal No: {session.terminal_id}")
-    write_line(f"User Id    : {current_operator}")
-    write_line(f"Date       : {session.business_date.strftime('%m/%d/%Y')}")
-    write_line(f"\nBEG. SI    : {beg_si}")
-    write_line(f"END. SI    : {end_si}\n")
-
-    # ── Negative entries ──────────────────────────────────────────────────
-    write_line("Negative Entries")
-    write_line(neg_row("Void Line Item",   void_line_items["total"],   void_line_items["count"]))
-    write_line(neg_row("Void Transaction", void_transactions["total"], void_transactions["count"]))
-    write_line(neg_row("Void Previous",    void_previous["total"],     void_previous["count"]))
-    write_line(neg_row("Item Returns",     abs(item_returns["total"] or 0),      item_returns["count"]))
-    write_line(neg_row("Cash Withdrawal",  cash_withdrawals["total"],  cash_withdrawals["count"]))
-    separator()
-    write_line(neg_gross("Total", total_neg_entries_amt))
-    write_line("")
-    # ── Gross sales & discounts ───────────────────────────────────────────
-    write_line(neg_gross("GROSS SALES", gross_sales))
-    write_line("\nLess:Discounts")
-    write_line(neg_row("Item Disc.",     discounts_total_except_sc,       discounts_count_except_sc))
-    write_line(neg_row("Item Amt Disc.", item_amt_disc["total"],   item_amt_disc["count"]))
-    write_line(neg_row("Senior % Disc.", senior_disc["total"],     senior_disc["count"]))
-    write_line(neg_row("     Amt.Disc.", senior_amt_disc["total"], senior_amt_disc["count"]))
-    separator()
-    write_line(neg_gross("Total", total_disc))
-
-    # ── Counts ────────────────────────────────────────────────────────────
-    write_line(f"\n{'Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>15}")
-    write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>15}")
-    separator()
-
-    # ── Tender breakdown ──────────────────────────────────────────────────
-    for t in tender_breakdown:
-        desc = (t["tender_desc"] or t["pcode"] or "CASH").upper()
-        write_line(tendered(desc, t["total"], t["count"]))
-    # write_line(neg_row("GC SALES", gc_sales["total"], gc_sales["count"]))
-    separator()
-    write_line(neg_gross("NET SALES", net_sales))
-    # write_line("")
-    separator()
-
-    # ── Terminal summary ──────────────────────────────────────────────────
-    write_line(center("Terminal Summary Total"))
-    printer.write(b"\x1b\x61\x00")
-    separator("=")
-    write_line(summary_row("OLD GRAND TOTAL", old_grand_total))
-    write_line(summary_row("NEW GRAND TOTAL", new_grand_total))
-    separator()
-    write_line(f"{'Total Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>13}")
-    write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>13}")
-    write_line(summary_row("Total Neg. Entries", total_neg_entries_amt))
-    write_line(summary_row("Total Gross Sales",  gross_sales))
-    write_line(summary_row("Total Discounts",    total_disc))
-    write_line(summary_row("Less Withdrawals:",  cash_withdrawals["total"] or 0))
-    write_line(summary_row("Total Daily Sales",  net_sales))
-    separator("=")
-
-    # ── VAT summary ───────────────────────────────────────────────────────
-    write_line(summary_row("Non-Vat:",       non_vat))
-    write_line(summary_row("Vatable:",       vatable_sales))
-    write_line(summary_row("VAT Amount:", vat_amount))
-
-    # ── Footer ────────────────────────────────────────────────────────────
-    printer.write(b"\x1b\x61\x01")
-    footers = _get_report_footers(terminal_config)
-
-    if footers:
-        for f in footers:
-            # Default alignment
-            align_cmd = b"\x1b\x61\x00"  # left
-
-            if f.is_centered:
-                align_cmd = b"\x1b\x61\x01"  # center
-            elif f.is_left_align:
-                align_cmd = b"\x1b\x61\x00"  # left
-
-            printer.write(align_cmd)
-            write_line(f.footer_text)
-
-        # Always reset to left after all footers
-        printer.write(b"\x1b\x61\x00")
-        write_line("\n\n\n\n\n\n")
-    else:
-        write_line("Thank you!")
-    printer.write(b"\x1b\x61\x00")
-
-
-    # ── Feed & cut ────────────────────────────────────────────────────────
-    printer.write(b"\x1d\x56\x00")
-
-    return printer.data
- 
- 
-# =============================================================================
-# RECEIPT CONTEXT AND FILE ARCHIVE  (see sales/archive.py)
-# =============================================================================
 
 def _build_receipt_context(receipt, terminal_config, session, current_operator):
     """Receipt data used by the screen, the printer and the saved copy."""
@@ -3870,7 +3629,7 @@ def _build_receipt_context(receipt, terminal_config, session, current_operator):
         "vat_exempt":       receipt.get("vat_exempt", ""),
         "vatable_amount":   receipt.get("vatable_amount", ""),
         "vat_amount":       receipt.get("vat_amount", ""),
-        "vat_rate": "{:.0%}".format(float(receipt.get("vat_rate", "0.12") or "0.12")),
+        "vat_rate": "{:.0%}".format(vat_fraction(receipt.get("vat_rate"))),
     }
 
 
@@ -4006,204 +3765,10 @@ def _do_print_x_reading(session, current_operator):
     Print an X-Reading report for an already-resolved POSSession object.
     X-Reading = snapshot of current session totals WITHOUT closing/resetting.
     """
-    terminal_config = _get_terminal_config()
-    if not terminal_config:
-        raise ValueError("Terminal configuration not found.")
-
-    setup_details = _get_store_details()
-    paper_width   = _get_paper_width(terminal_config)
-
-    # ── Aggregate session data ─────────────────────────────────────────────────
-    headers_qs = TransactionHeader.objects.filter(session=session)
-
-    si_numbers = headers_qs.order_by("transaction_no").values_list("transaction_no", flat=True)
-    beg_si = si_numbers.first() or "00000000"
-    end_si = si_numbers.last()  or "00000000"
-
-    void_line_items   = headers_qs.filter(transaction_type__in=[TRTYPE_VOID_ITEM, TRTYPE_VOID_ITEM_LEGACY]).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    void_transactions = headers_qs.filter(transaction_type__in=[TRTYPE_VOID_TRANS, TRTYPE_VOID_TRANS_LEGACY]).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    void_previous     = headers_qs.filter(transaction_type=TRTYPE_VOID_PREVIOUS).aggregate(total=Sum("items__item_price_ext"), count=Count("id"))
-    item_returns      = headers_qs.filter(return_code="R").aggregate(total=Sum("items__item_price_ext"),      count=Count("id"))
-    cash_withdrawals  = Payment.objects.filter(header__session=session, pcode="CW").aggregate(total=Sum("amount"), count=Count("id"))
-
-    total_neg = sum(filter(None, [
-        abs(void_line_items["total"]) if void_line_items["total"] else None,
-        abs(void_transactions["total"]) if void_transactions["total"] else None,
-        abs(void_previous["total"]) if void_previous["total"] else None,
-        abs(item_returns["total"]) if item_returns["total"] else None,
-        abs(cash_withdrawals["total"]) if cash_withdrawals["total"] else None,
-    ]))
-
-    sales_headers = headers_qs.exclude(transaction_type__in=VOID_TRANSACTION_TYPES_ALL).exclude(return_code="R")
-
-    # my additions
-    item_returns_orig_price      = headers_qs.filter(return_code="R").aggregate(total=Sum("items__item_price"),      count=Count("id"))
-    gross_sales = (
-        TransactionItem.objects.filter(header__in=sales_headers)
-        .aggregate(total=Sum("item_price"))["total"] or Decimal("0")
-    )
-
-
-    item_disc       = TransactionItem.objects.filter(header__in=sales_headers, discount_code="EMP").aggregate(total=Sum("item_discount"), count=Count("id"))
-    pwd_disc       = TransactionItem.objects.filter(header__in=sales_headers, discount_code="PWD").aggregate(total=Sum("item_discount"), count=Count("id"))
-    item_amt_disc   = TransactionItem.objects.filter(header__in=sales_headers, discount_code="IA").aggregate(total=Sum("item_discount"), count=Count("id"))
-    senior_disc     = TransactionItem.objects.filter(header__in=sales_headers, discount_code="SC").aggregate(total=Sum("item_discount"), count=Count("id"))
-    senior_amt_disc = TransactionItem.objects.filter(header__in=sales_headers, discount_code="SA").aggregate(total=Sum("item_discount"), count=Count("id"))
-
-    discounts_total_except_sc = (item_disc["total"] or 0) + (pwd_disc["total"] or 0)
-    discounts_count_except_sc = (item_disc["count"] or 0) + (pwd_disc["count"] or 0)
-    total_disc = sum(filter(None, [
-        item_disc["total"], item_amt_disc["total"],
-        senior_disc["total"], senior_amt_disc["total"],
-        pwd_disc["total"],
-    ]))
-
-    customer_count   = sales_headers.aggregate(total=Sum("customer_count"))["total"] or 0
-    total_items_sold = TransactionItem.objects.filter(header__in=sales_headers).aggregate(total=Sum("item_qty"))["total"] or 0
-
-    tender_breakdown = (
-        Payment.objects.filter(header__in=sales_headers)
-        .values("tender_desc", "pcode")
-        .annotate(total=Sum("amount"), count=Count("id"))
-        .order_by("tender_desc")
-    )
-
-
-    item_returns_orig_price_total = item_returns_orig_price["total"] or Decimal("0")
-    final_gross_sales = gross_sales - Decimal(str(item_returns_orig_price_total or 0))
-    net_sales             = final_gross_sales - Decimal(str(total_disc))
-    total_neg_entries_amt = Decimal(str(total_neg or 0))
-
-    # VAT_RATE      = Decimal("0.12")
-    vatable_sales = net_sales / (1 + VAT_RATE)
-    vat_amount    = net_sales - vatable_sales
-    non_vat       = Decimal("0")
-
-    now = datetime.datetime.now()
-
-    # ── Open printer ───────────────────────────────────────────────────────────
-    printer, _ = _get_printer(terminal_config)
-
-    def write_line(text=""):
-        printer.write((str(text) + "\n").encode("utf-8"))
-
-    def separator(char="-"):
-        write_line(char * paper_width)
-
-    def fmt_count(val):
-        try:
-            return f"{int(val):>5}"
-        except (TypeError, ValueError):
-            return f"{'0':>5}"
-
-    def neg_row(label, amount, count):
-        return (
-            f"     {label:<{paper_width - 21}}"
-            f"{float(amount or 0):>10,.2f}"
-            f"{int(count or 0):>5}"
-        )
-
-    def tendered(label, amount, count):
-        return (
-            f"{label:<{paper_width - 25}}"
-            f"{float(amount or 0):>18,.2f}"
-            f"{int(count or 0):>6}"
-        )
-
-    def summary_row(label, amount, count=None):
-        amt_str = f"{float(amount or 0):>10,.2f}"
-        if count is not None:
-            return f"{label:<{paper_width - 14}}{amt_str}{int(count):>5}"
-        return f"{label:<{paper_width - 13}}{amt_str}"
-
-    def neg_gross(label, amount):
-        return f"{label:<{paper_width - 16}}{float(amount or 0):>10,.2f}"
-
-    def center(text):
-        return text.center(paper_width)
-
+    data = _build_reading(readings.X_READING, session, current_operator)
+    printer, _ = _get_printer(_get_terminal_config())
     try:
-        # ── Store header ───────────────────────────────────────────────────────
-        printer.write(b"\x1b\x61\x01")
-        db_headers = list(terminal_config.headers.all().order_by("line_number"))
-        for h in db_headers:
-            write_line(h.header_text)
-        if not db_headers:
-            write_line(setup_details.store_name or "OTTO Store")
-
-        write_line(center("\n***** X-Reading Report *****\n"))
-
-        printer.write(b"\x1b\x61\x00")
-
-        # ── Terminal info ──────────────────────────────────────────────────────
-        write_line(f"StoreId    : {session.store_id}")
-        write_line(f"Terminal No: {session.terminal_id}")
-        write_line(f"User Id    : {current_operator}")
-        write_line(f"Date       : {session.business_date.strftime('%m/%d/%Y')}")
-        write_line(f"Time       : {now.strftime('%I:%M:%S %p')}")
-        write_line(f"\nBEG. SI    : {beg_si}")
-        write_line(f"END. SI    : {end_si}\n")
-
-        # ── Negative entries ───────────────────────────────────────────────────
-        write_line("Negative Entries")
-        write_line(neg_row("Void Line Item",   void_line_items["total"],   void_line_items["count"]))
-        write_line(neg_row("Void Transaction", void_transactions["total"], void_transactions["count"]))
-        write_line(neg_row("Void Previous",    void_previous["total"],     void_previous["count"]))
-        write_line(neg_row("Item Returns",     abs(item_returns["total"] or 0),      item_returns["count"]))
-        write_line(neg_row("Cash Withdrawal",  cash_withdrawals["total"],  cash_withdrawals["count"]))
-        separator()
-        write_line(neg_gross("Total", total_neg_entries_amt))
-        write_line("")
-
-        # ── Gross sales & discounts ────────────────────────────────────────────
-        write_line(neg_gross("GROSS SALES", final_gross_sales))
-        write_line("\nLess:Discounts")
-        write_line(neg_row("Item Disc.",     discounts_total_except_sc,       discounts_count_except_sc))
-        write_line(neg_row("Item Amt Disc.", item_amt_disc["total"],   item_amt_disc["count"]))
-        write_line(neg_row("Senior % Disc.", senior_disc["total"],     senior_disc["count"]))
-        write_line(neg_row("     Amt.Disc.", senior_amt_disc["total"], senior_amt_disc["count"]))
-        separator()
-        write_line(neg_gross("Total", total_disc))
-
-        # ── Counts ────────────────────────────────────────────────────────────
-        write_line(f"\n{'Customer Count':<{paper_width - 16}}{fmt_count(customer_count):>15}")
-        write_line(f"{'Total Item Sold':<{paper_width - 16}}{fmt_count(total_items_sold):>15}")
-        separator()
-
-        # ── Tender breakdown ───────────────────────────────────────────────────
-        for t in tender_breakdown:
-            desc = (t["tender_desc"] or t["pcode"] or "CASH").upper()
-            write_line(tendered(desc, t["total"], t["count"]))
-        separator()
-        write_line(neg_gross("NET SALES", net_sales))
-        write_line("")
-        separator()
-
-        # ── VAT summary ────────────────────────────────────────────────────────
-        write_line(summary_row("Non-Vat:",       non_vat))
-        write_line(summary_row("Vatable:",       vatable_sales))
-        write_line(summary_row("V.A.T. Amount:", vat_amount))
-        separator("=")
-
-        # ── Footer ─────────────────────────────────────────────────────────────
-        printer.write(b"\x1b\x61\x01")
-        footers = _get_report_footers(terminal_config)
-
-        if footers:
-            for f in footers:
-                align_cmd = b"\x1b\x61\x01" if f.is_centered else b"\x1b\x61\x00"
-                printer.write(align_cmd)
-                write_line(f.footer_text)
-            printer.write(b"\x1b\x61\x00")
-        else:
-            write_line("** THIS IS NOT AN OFFICIAL RECEIPT **")
-
-        printer.write(b"\x1b\x61\x00")
-        write_line("\n\n\n\n\n")
-
-        # ── Feed & cut ─────────────────────────────────────────────────────────
-        printer.write(b"\x1d\x56\x00")
-
+        printer.write(data)
     finally:
         printer.close()
 
@@ -4327,14 +3892,13 @@ def close_session(request):
         _archive_z_reading(closed_session, z_report, printed=z_print_error is None)
 
     # Step 3: Update POSTransNumber + AccountingSummary
-    # Only runs when the print succeeded, keeping paper and DB in sync.
-    # If the print failed we skip this so grand totals are not incremented
-    # for a report that was never actually printed.
+    # Runs even when printing failed: the day's sales belong in the grand total,
+    # and the saved Z-Reading can be reprinted from Reports > Z-Reading History.
     z_db_error = None
-    if not z_print_error and closed_session is not None:
+    if closed_session is not None:
         try:
             update_z_reading_db(closed_session, user)
-            audit(Action.Z_READ, session_id=session.pk)
+            audit(Action.Z_READ, session_id=session.pk, printed=z_print_error is None)
         except Exception as e:
             log_exception(Kind.DATA, Code.ZREAD_UPDATE_FAILED, f"Z-Reading DB update failed after session close: {e}",
                           exc=e, entity="z_reading", entity_id=session.pk)
@@ -4357,12 +3921,12 @@ def close_session(request):
         messages.warning(
             request,
             f"Session closed successfully, but Z-Reading could not be printed: "
-            f"{z_print_error}. Please reprint manually.",
+            f"{z_print_error}. Reprint it from Reports > Z-Reading History.",
         )
-    elif z_db_error:
+    if z_db_error:
         messages.error(
             request,
-            f"Session closed and Z-Reading printed, but the summary records "
+            f"Session closed, but the grand total and summary records "
             f"could not be saved: {z_db_error}. Please notify your administrator.",
         )
 

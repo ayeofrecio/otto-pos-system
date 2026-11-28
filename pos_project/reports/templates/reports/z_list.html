@@ -1,0 +1,28 @@
+{% extends "reports/_base.html" %}
+
+{% block title %}Z-Reading History{% endblock %}
+
+{% block content %}
+<h1>R5 · Z-Reading History</h1>
+{% include "reports/_filters.html" %}
+
+<div class="wrap">
+  <table>
+    <thead><tr><th>Business date</th><th>Terminal</th><th>Session</th><th>Saved at</th><th>Printed</th><th></th></tr></thead>
+    <tbody>
+      {% for entry in entries %}
+        <tr>
+          <td>{{ entry.business_date|date:"Y-m-d" }}</td>
+          <td>{{ entry.terminal_id }}</td>
+          <td>#{{ entry.session_id }}</td>
+          <td>{{ entry.saved_at|date:"Y-m-d H:i:s" }}</td>
+          <td>{% if entry.printed %}<span class="ok">Printed</span>{% else %}<span class="bad">Not printed</span>{% endif %}</td>
+          <td><a href="{% url 'z_view' entry.name %}">View / reprint</a></td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="6" class="muted">No saved Z-Readings for these filters.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

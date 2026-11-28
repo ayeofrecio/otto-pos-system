@@ -459,6 +459,14 @@
       return;
     }
 
+    // Function keys only: a printable key would fire while typing a barcode.
+    const reportsBtn = document.getElementById('reports-btn');
+    if (reportsBtn && (POS_FKEYS.jRep || '').length > 1 && evt.key === POS_FKEYS.jRep) {
+      evt.preventDefault();
+      reportsBtn.click();
+      return;
+    }
+
     if (POS_FKEYS.cWithD && evt.key === POS_FKEYS.cWithD) {
       evt.preventDefault();
       window.openCashInOutModal('OUT');

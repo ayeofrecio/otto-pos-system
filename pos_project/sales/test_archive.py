@@ -324,7 +324,8 @@ class ZReadingArchiveTests(_POSBase):
         self.assertIn("Z-Reading could not be printed: offline", shown[0])
         self.only_file("*_ZREAD_UNPRINTED_*.txt")
         self.only_file("*_ZREAD_UNPRINTED_*.prn")
-        self.assertEqual(POSTransNumber.objects.get().grand_tot, Decimal("1000.00"))
+        # The day still counts; the saved Z can be reprinted from Reports.
+        self.assertEqual(POSTransNumber.objects.get().grand_tot, Decimal("1100.00"))
 
     def test_invalid_closing_cash_shows_error_and_keeps_session_open(self):
         response = self.client.post(reverse("sales:close_session"), {"closing_cash": "-1"})

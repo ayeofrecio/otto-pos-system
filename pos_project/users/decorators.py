@@ -36,21 +36,29 @@ ROLE_LEVELS = {
 # Core role-level decorator
 # ---------------------------------------------------------
 
+def has_role_level(user, min_role_level):
+    """True for an active, signed-in user at or above this role level."""
+
+    if not user.is_authenticated:
+        return False
+
+    if user.is_suspended:
+        return False
+
+    return ROLE_LEVELS.get(user.role, 0) >= min_role_level
+
+
+def can_view_reports(user):
+    """Same rule as @manager_required; used to show the Reports button."""
+    return has_role_level(user, ROLE_LEVELS[Users.ROLE_MANAGER])
+
+
 def role_required(min_role_level):
 
     def decorator(view_func):
 
         def check(user):
-
-            if not user.is_authenticated:
-                return False
-
-            if user.is_suspended:
-                return False
-
-            user_level = ROLE_LEVELS.get(user.role, 0)
-
-            return user_level >= min_role_level
+            return has_role_level(user, min_role_level)
 
         return user_passes_test(check)(view_func)
 

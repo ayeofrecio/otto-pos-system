@@ -77,12 +77,15 @@
                 'key-voidtr': 'voidTr',
                 'key-ivoida': 'iVoidA',
                 'key-cwithd': 'cWithD',
-                'key-sman': 'sman'
+                'key-sman': 'sman',
+                'key-jrep': 'jRep'
             };
 
             for (const [elemId, posKeyName] of Object.entries(keyMappings)) {
                 const elem = document.getElementById(elemId);
-                if (elem && POS_FKEYS[posKeyName]) {
+                // Reports has a hotkey only when it is a function key (see cashier.js).
+                const unused = posKeyName === 'jRep' && (POS_FKEYS.jRep || '').length === 1;
+                if (elem && POS_FKEYS[posKeyName] && !unused) {
                     elem.textContent = POS_FKEYS[posKeyName];
                 }
             }

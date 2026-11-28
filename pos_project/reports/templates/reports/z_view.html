@@ -1,0 +1,16 @@
+{% extends "reports/_base.html" %}
+
+{% block title %}Z-Reading session {{ entry.session_id }}{% endblock %}
+
+{% block content %}
+<h1>Z-Reading · {{ entry.business_date|date:"Y-m-d" }} · Terminal {{ entry.terminal_id }} · Session #{{ entry.session_id }}</h1>
+<p><a href="{% url 'z_history' %}?date_from={{ entry.business_date|date:'Y-m-d' }}&amp;date_to={{ entry.business_date|date:'Y-m-d' }}&amp;terminal={{ entry.terminal_id }}">&laquo; Back to history</a></p>
+
+<form class="filters" method="post" action="{% url 'z_reprint' entry.name %}">
+  {% csrf_token %}
+  <label>Manager PIN <input type="password" name="manager_pin" autocomplete="off" required></label>
+  <button type="submit" class="primary">Reprint (marked REPRINT)</button>
+</form>
+
+<div class="card"><pre>{{ text }}</pre></div>
+{% endblock %}

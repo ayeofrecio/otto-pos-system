@@ -1,0 +1,114 @@
+{% extends "reports/_base.html" %}
+
+{% block content %}
+<h1>Reports</h1>
+{% include "reports/_filters.html" %}
+
+{% if not error %}
+<div class="tiles">
+  {% for label, value in tiles %}
+    <div class="card tile"><span class="muted">{{ label }}</span><b>{{ value }}</b></div>
+  {% endfor %}
+</div>
+
+<h2>BIR Health Check</h2>
+<div class="card">
+  {% if has_data %}
+    <ul class="checks">
+      {% for check in checks %}
+        <li>
+          {% if check.ok %}
+            <span class="ok">✔ Pass</span> {{ check.title }}
+          {% else %}
+            <details>
+              <summary><span class="bad">✖ {{ check.problems|length }} to check</span> {{ check.title }}</summary>
+              <ul>
+                {% for problem in check.shown %}<li>{{ problem }}</li>{% endfor %}
+                {% if check.hidden_count %}<li>…and {{ check.hidden_count }} more.</li>{% endif %}
+              </ul>
+            </details>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <span class="muted">No transactions or closed days in these dates, so there is nothing to check.</span>
+  {% endif %}
+</div>
+{% endif %}
+
+<h2>BIR reports</h2>
+<div class="grid">
+  {% for report in reports %}
+    <section class="card report-card">
+      <div>
+        <h3>{{ report.code }} · {{ report.title }}</h3>
+        <div class="muted">{{ report.description }} <br>BIR checklist {{ report.bir_ref }}</div>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="{% url 'report_run' report.slug %}?{{ query }}">View</a>
+        <a class="btn" href="{% url 'report_run' report.slug %}?{{ query }}&amp;fmt=pdf" target="_blank" rel="noopener">PDF</a>
+        <a class="btn" href="{% url 'report_run' report.slug %}?{{ query }}&amp;fmt=csv">CSV</a>
+      </div>
+    </section>
+  {% endfor %}
+</div>
+
+<h2>Readings and records</h2>
+<div class="grid">
+  <section class="card report-card">
+    <div>
+      <h3>R5 · Z-Reading History</h3>
+      <div class="muted">View and reprint saved Z-Readings. <br>BIR checklist 2.7, 3.1, 3.3</div>
+    </div>
+    <div class="actions"><a class="btn primary" href="{% url 'z_history' %}?{{ query }}">Open</a></div>
+  </section>
+  <section class="card report-card">
+    <div>
+      <h3>R6 · X-Reading</h3>
+      <div class="muted">Print the open session's totals. The session stays open. <br>BIR checklist 3.1</div>
+    </div>
+    <form class="actions" method="post" action="{% url 'x_reading_report' %}">
+      {% csrf_token %}
+      <button type="submit" class="primary">Print X-Reading</button>
+    </form>
+  </section>
+  <section class="card report-card">
+    <div>
+      <h3>R10 · Audit Trail</h3>
+      <div class="muted">Voids, overrides, reprints and report runs. <br>BIR checklist 3.5</div>
+    </div>
+    <div class="actions">
+      <a class="btn primary" href="{% url 'auditlog:audit_list' %}?date_from={{ filters.date_from|date:'Y-m-d' }}&amp;date_to={{ filters.date_to|date:'Y-m-d' }}">Open</a>
+    </div>
+  </section>
+  <section class="card report-card">
+    <div>
+      <h3>R11 · SC/PWD Sales Books</h3>
+      <div class="muted">Not applicable to a shoe store (BIR review, control 1.5). Confirm with your tax adviser.</div>
+    </div>
+    <div class="actions"><span class="muted">N/A</span></div>
+  </section>
+</div>
+
+<h2>R9 · Series Sales Report (per session)</h2>
+<div class="wrap">
+  <table>
+    <thead><tr><th>Business date</th><th>Terminal</th><th>Session</th><th>Opened by</th><th>Status</th><th>Report</th></tr></thead>
+    <tbody>
+      {% for session in sessions %}
+        <tr>
+          <td>{{ session.business_date|date:"Y-m-d" }}</td>
+          <td>{{ session.terminal_id }}</td>
+          <td>#{{ session.id }}</td>
+          <td>{{ session.opened_by.username }}</td>
+          <td>{{ session.get_status_display }}</td>
+          <td><a href="{% url 'series_report' %}?session_id={{ session.id }}&amp;paper=long" target="_blank" rel="noopener">PDF</a></td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="6" class="muted">No sessions in these dates.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
