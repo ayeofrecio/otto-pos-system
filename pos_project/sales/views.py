@@ -2996,6 +2996,37 @@ def _session_close_totals(session):
     # Sales figures are the ones the Z-Reading prints.
     sales = figures.session_totals(session)
 
+    # Item-level discounts from sale items only
+    item_discounts = session_items.filter(
+        header__transaction_type__in=["S", ""]  # normal sale type
+    ).exclude(
+        header__return_code=TAG_ITEM_RETURN
+    ).aggregate(
+        total=Sum(
+            models.ExpressionWrapper(
+                models.F("item_discount") * models.F("item_qty"),
+                output_field=models.DecimalField()
+            )
+        )
+    )["total"] or Decimal("0")
+
+    items_net = session_items.aggregate(
+        total=Sum("item_price_ext")
+    )["total"] or Decimal("0")
+
+    total_change = sale_headers.aggregate(
+        total=Sum("change_amount")
+    )["total"] or Decimal("0")
+
+    total_discounts = sale_headers.aggregate(
+        total=Sum("trans_disc_amount")
+    )["total"] or Decimal("0")
+
+
+
+    total_discounts += item_discounts
+    gross_sales = items_net + item_discounts
+    
     # --- Cash tender breakdown ---
     paid_in_cash = session_payments.filter(
         pcode__in=cash_tender_codes,
@@ -3033,20 +3064,21 @@ def _session_close_totals(session):
     #     CashInOut.objects.filter(session=session, movement_type=CashInOut.TYPE_OUT)
     #     .aggregate(total=Sum("amount"))["total"] or Decimal("0")
     # )
+    final_gross_sale = gross_sales 
     # TODO: manual cash in/out (pending task)
     total_mid_cash_in = Decimal("0")
     total_mid_cash_out = Decimal("0")
     # --- Cash totals ---
-    # expected = change fund + cash sales - cash returned
     expected_cash = (
         session.opening_cash
         + total_mid_cash_in
         + paid_in_cash
         - total_mid_cash_out
-        - cash_returned
+        - abs(cash_returned)
         # - total_change
     )
     net_worth     = expected_cash + credit_debit_total
+    net_sales = gross_sales - total_discounts
 
     return {
         "cash_fund": session.opening_cash,
@@ -3918,13 +3950,17 @@ def close_session(request):
     # Even when printing or DB update fails, we still log out — the session
     # is already closed and cannot be reverted from here.
     if z_print_error:
-        messages.warning(
+        print(
+        # messages.warning(
             request,
             f"Session closed successfully, but Z-Reading could not be printed: "
             f"{z_print_error}. Reprint it from Reports > Z-Reading History.",
         )
-    if z_db_error:
-        messages.error(
+    # if z_db_error:
+        # messages.error(
+    elif z_db_error:
+        # messages.error(
+        print(
             request,
             f"Session closed, but the grand total and summary records "
             f"could not be saved: {z_db_error}. Please notify your administrator.",
